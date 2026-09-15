@@ -37,7 +37,7 @@ from typing import Iterable
 
 SHORT_APP_NAME = "CoD BO2 Translation Toolkit"
 APP_NAME = "Call of Duty Black Ops 2 Translation Toolkit"
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 FORMAT_VERSION = 1
 BIN_MAGIC = b"BO2TRBIN"
 BIN_VERSION = 1
@@ -95,6 +95,32 @@ FONT_FILE_NAMES = {
 
 REFERENCE_RE = re.compile(r"^\s*REFERENCE\s+(.+?)\s*$")
 LANG_RE = re.compile(r"^\s*LANG_ENGLISH\s+(.+?)\s*$")
+
+
+# Campaign zones in story order. Segment suffixes are separate fastfiles loaded
+# during the same mission, so they stay next to their parent zone.
+CAMPAIGN_ZONE_ORDER = (
+    "angola",
+    "angola_2",
+    "monsoon",
+    "afghanistan",
+    "nicaragua",
+    "pakistan",
+    "pakistan_2",
+    "pakistan_3",
+    "karma",
+    "karma_2",
+    "panama",
+    "panama_2",
+    "panama_3",
+    "yemen",
+    "blackout",
+    "la_1",
+    "la_1b",
+    "la_2",
+    "haiti",
+)
+CAMPAIGN_ZONE_RANK = {name: index for index, name in enumerate(CAMPAIGN_ZONE_ORDER)}
 
 
 @dataclass
@@ -322,6 +348,7 @@ def collect_csv_records(text_root: Path) -> list[TextRecord]:
                 TextRecord(
                     record_type="csv",
                     source_rel_path=rel_path,
+                    reference=row[0],
                     row=row_index,
                     column=3,
                     original=row[3],
@@ -330,10 +357,217 @@ def collect_csv_records(text_root: Path) -> list[TextRecord]:
     return records
 
 
-def collect_text_records(source_root: Path) -> list[TextRecord]:
+def natural_sort_key(value: str) -> tuple[tuple[int, object], ...]:
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", value)
+        if part
+    )
+
+
+def zone_name_from_path(path: str) -> str:
+    stem = Path(path).stem.casefold()
+    return stem[3:] if stem.startswith("en_") else stem
+
+
+def scenario_zone_rank(value: str) -> tuple[int, int, tuple[tuple[int, object], ...]]:
+    """Put campaign missions first, then side modes and shared/menu text."""
+    stem = zone_name_from_path(value)
+    if stem in CAMPAIGN_ZONE_RANK:
+        return (0, CAMPAIGN_ZONE_RANK[stem], ())
+    if stem.startswith(("so_", "su_")):
+        return (1, 0, natural_sort_key(stem))
+    if stem in {"frontend", "common", "code_post_gfx", "patch"}:
+        shared_rank = {"frontend": 0, "common": 1, "code_post_gfx": 2, "patch": 3}
+        return (2, shared_rank[stem], ())
+    return (3, 0, natural_sort_key(stem))
+
+
+def soundbank_zone_name(path: Path) -> str:
+    name = path.name.casefold()
+    for suffix in (".english.aliases.csv", ".aliases.csv", ".csv"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if name.startswith("spl_"):
+        name = name[4:]
+    return name
+
+
+def collect_soundbank_subtitle_references(source_root: Path) -> set[str]:
+    """Return subtitle references that are backed by a dumped sound alias."""
+    candidates = [source_root / "soundbank", text_root_for(source_root) / "soundbank"]
+    soundbank_root = next((path for path in candidates if path.is_dir()), None)
+    if soundbank_root is None:
+        return set()
+
+    ordered_files = sorted(
+        soundbank_root.glob("*.aliases.csv"),
+        key=lambda path: (scenario_zone_rank(soundbank_zone_name(path)), natural_sort_key(path.name)),
+    )
+    result: set[str] = set()
+    for path in ordered_files:
+        try:
+            rows = csv.DictReader(read_text(path).splitlines())
+            for row in rows:
+                reference = str(row.get("Subtitle") or "").strip()
+                if reference:
+                    result.add(reference.casefold())
+        except (csv.Error, OSError):
+            continue
+    return result
+
+
+def dialogue_reference_sort_key(reference: str) -> tuple[tuple[int, object], ...]:
+    """Sort VOX references by their authored scene/conversation/line numbers."""
+    normalized = reference.casefold()
+    marker = normalized.find("_vox_")
+    if marker >= 0:
+        normalized = normalized[marker + len("_vox_") :]
+    return natural_sort_key(normalized)
+
+
+def video_scenario_rank(clip_name: str) -> tuple[int, int, tuple[tuple[int, object], ...]]:
+    """Place cinematic subtitle clips beside the campaign zone they belong to."""
+    clip = clip_name.casefold()
+    if clip in {"intro", "prologue"}:
+        return (-1, 0 if clip == "intro" else 1, ())
+
+    zone_prefixes = (
+        ("angola_2", "angola_2"),
+        ("angola", "angola"),
+        ("monsoon", "monsoon"),
+        ("afghanistan", "afghanistan"),
+        ("nicaragua", "nicaragua"),
+        ("pakistan_3", "pakistan_3"),
+        ("pakistan_2", "pakistan_2"),
+        ("pakistan", "pakistan"),
+        ("karma_2", "karma_2"),
+        ("karma", "karma"),
+        ("panama_3", "panama_3"),
+        ("panama_2", "panama_2"),
+        ("panama", "panama"),
+        ("yemen", "yemen"),
+        ("blackout", "blackout"),
+        ("la_1b", "la_1b"),
+        ("la_1", "la_1"),
+        ("la_2", "la_2"),
+        ("haiti", "haiti"),
+    )
+    for prefix, zone in zone_prefixes:
+        if clip == prefix or clip.startswith(prefix + "_"):
+            return scenario_zone_rank(zone)
+
+    if clip.startswith("so_"):
+        return scenario_zone_rank(clip)
+    if re.match(r"^[abc]\d", clip) or clip == "a7x":
+        return (0, len(CAMPAIGN_ZONE_ORDER), natural_sort_key(clip))
+    return (3, 0, natural_sort_key(clip))
+
+
+def reference_scenario_rank(reference: str, fallback_path: str) -> tuple[int, int, tuple[tuple[int, object], ...]]:
+    """Infer a campaign zone from a localization reference when possible."""
+    source_zone = zone_name_from_path(fallback_path)
+    if source_zone not in {"patch", "common", "code_post_gfx"}:
+        return scenario_zone_rank(fallback_path)
+
+    normalized = reference.casefold()
+    for zone in sorted(CAMPAIGN_ZONE_ORDER, key=len, reverse=True):
+        if normalized.startswith(zone + "_"):
+            return scenario_zone_rank(zone)
+    if normalized.startswith("la_shared_"):
+        return scenario_zone_rank("la_1")
+    if normalized.startswith("pakistan_shared_"):
+        return scenario_zone_rank("pakistan")
+    return scenario_zone_rank(fallback_path)
+
+
+def vidsubtitle_fallback_rank(reference: str) -> tuple[int, int, tuple[tuple[int, object], ...]]:
+    """Map patched VIDSUBTITLES references when their CSV text differs slightly."""
+    parts = reference.casefold().split("_", 2)
+    code = parts[1] if len(parts) > 1 else ""
+    if code in {"int", "pro"}:
+        return (-1, 0 if code == "int" else 1, ())
+    code_zones = {
+        "ang": "angola",
+        "mon": "monsoon",
+        "afg": "afghanistan",
+        "afg2": "afghanistan",
+        "afg3": "so_cmp_afghanistan",
+        "nic": "nicaragua",
+        "pak": "pakistan",
+        "kar": "karma",
+        "kam": "karma_2",
+        "pan": "panama",
+        "yem": "yemen",
+        "com": "blackout",
+        "coma": "blackout",
+        "comb": "blackout",
+        "com3": "blackout",
+        "los": "la_1",
+        "losa": "la_1",
+        "losb": "la_1",
+        "hai": "haiti",
+        "haa": "haiti",
+        "hab": "haiti",
+        "hac": "haiti",
+    }
+    if code in code_zones:
+        return scenario_zone_rank(code_zones[code])
+    if code.startswith(("a1", "a2", "a3", "b1", "b2", "b3", "c1")) or code == "a7x":
+        return (0, len(CAMPAIGN_ZONE_ORDER), natural_sort_key(code))
+    return scenario_zone_rank("patch")
+
+
+def order_text_records_for_scenario(source_root: Path, records: list[TextRecord]) -> list[TextRecord]:
+    soundbank_subtitles = collect_soundbank_subtitle_references(source_root)
+    video_text_positions: dict[str, tuple] = {}
+    for record in records:
+        if record.record_type != "csv":
+            continue
+        position = (video_scenario_rank(record.reference), natural_sort_key(record.reference), record.row)
+        current = video_text_positions.get(record.original)
+        if current is None or position < current:
+            video_text_positions[record.original] = position
+
+    def key(item: tuple[int, TextRecord]) -> tuple:
+        original_index, record = item
+        if record.record_type == "csv":
+            # Rows for a clip are already chronological; the clip itself must be
+            # moved beside its mission because subtitles.csv is name-sorted.
+            return (video_scenario_rank(record.reference), 0, natural_sort_key(record.reference), record.row, 0, original_index)
+
+        reference = record.reference.casefold()
+        if reference.startswith("vidsubtitles_"):
+            position = video_text_positions.get(record.original)
+            if position is not None:
+                zone_rank, clip_key, row = position
+            else:
+                zone_rank, clip_key, row = vidsubtitle_fallback_rank(reference), natural_sort_key(reference), 0
+            return (zone_rank, 0, clip_key, row, 1, original_index)
+
+        zone_rank = reference_scenario_rank(reference, record.source_rel_path)
+        if "introscreen_line_" in reference:
+            within = (1, natural_sort_key(reference), 0, 0)
+        elif "_vox_" in reference:
+            # Alias CSV rows are lexicographically sorted (1, 10, ..., 2), not
+            # chronologically sorted. VOX identifiers encode scene/conversation/
+            # line numbers, so natural numeric order is the reliable flow key.
+            # Unused/cut lines remain in their numeric position as well.
+            within = (2, dialogue_reference_sort_key(reference), 0 if reference in soundbank_subtitles else 1, 0)
+        else:
+            within = (3, natural_sort_key(reference), 0, 0)
+        return (zone_rank, *within, original_index)
+
+    return [record for _index, record in sorted(enumerate(records), key=key)]
+
+
+def collect_text_records(source_root: Path, ordering: str = "scenario") -> list[TextRecord]:
     text_root = text_root_for(source_root)
     records = collect_str_records(text_root)
     records.extend(collect_csv_records(text_root))
+    if ordering == "scenario":
+        records = order_text_records_for_scenario(source_root, records)
     return records
 
 
@@ -404,7 +638,8 @@ def write_directory_txt(records: list[TextRecord], output_root: Path) -> dict:
 
     text_files: list[str] = []
     manifest_records: list[dict] = []
-    for source_rel, group in sorted(grouped.items()):
+    # Directory exports intentionally preserve each source file's own order.
+    for source_rel, group in grouped.items():
         text_rel = f"{Path(source_rel).with_suffix('').as_posix()}.txt"
         text_rel = f"{TEXT_ROOT_NAME}/{text_rel}"
         text_files.append(text_rel)
@@ -458,8 +693,15 @@ def export_texts(
     layout: str,
     directory_format: str,
     text_name: str = DEFAULT_EXPORT_NAME,
+    ordering: str | None = None,
 ) -> dict:
-    records = collect_text_records(source_root)
+    if ordering is None:
+        ordering = "scenario" if layout == "single" else "source"
+    if ordering not in {"scenario", "source"}:
+        raise ValueError(f"Unsupported text ordering: {ordering}")
+    if layout != "single" and ordering == "scenario":
+        raise ValueError("Scenario Flow is available only with One TXT file output.")
+    records = collect_text_records(source_root, ordering=ordering)
     output_root.mkdir(parents=True, exist_ok=True)
 
     if layout == "single":
@@ -480,6 +722,7 @@ def export_texts(
         "asset": "text",
         "layout": layout,
         "text_format": text_format,
+        "ordering": ordering,
         "total_records": len(records),
         "text_files": export_data["text_files"],
         "records": export_data["records"],
@@ -1749,7 +1992,7 @@ def package_project(
         "output_files": [output_path.name],
     }
 
-    proxy_path = find_proxy_dll()
+    proxy_path = runtime_dll if runtime_dll and runtime_dll.is_file() else find_proxy_dll()
     if proxy_path:
         shutil.copy2(proxy_path, output_root / PROXY_DLL_NAME)
         package_manifest["copied_proxy_dll"] = PROXY_DLL_NAME
@@ -1792,6 +2035,7 @@ def extract_assets(
     mode: str,
     layout: str,
     directory_format: str,
+    text_ordering: str | None = None,
 ) -> dict:
     if not game_dir.is_dir():
         raise FileNotFoundError("The selected game folder does not exist.")
@@ -1815,7 +2059,9 @@ def extract_assets(
         "mode": mode,
     }
     if mode in {"text", "both"}:
-        result["text"] = export_texts(resolved_source, output_root, layout, directory_format)
+        if text_ordering is None:
+            text_ordering = "scenario" if layout == "single" else "source"
+        result["text"] = export_texts(resolved_source, output_root, layout, directory_format, ordering=text_ordering)
     if mode in {"font", "both"}:
         result["font"] = export_fonts(resolved_source, output_root)
     warnings = []
@@ -1833,7 +2079,7 @@ def extract_assets(
 
 class ToolkitApp(tk.Tk):
     WINDOW_WIDTH = 760
-    WINDOW_HEIGHT = 770
+    WINDOW_HEIGHT = 820
 
     ASSET_LABELS = {
         "Text and Fonts": "both",
@@ -1846,9 +2092,13 @@ class ToolkitApp(tk.Tk):
         "Original STR/CSV files": ("directory", "original"),
     }
     TEXT_EXPORT_HINTS = {
-        "One TXT file (recommended)": "Exports every translatable line into one TXT file and writes a manifest next to it.",
-        "Folder of TXT files": "Exports one TXT file for each original source file and writes one manifest at the output root.",
-        "Original STR/CSV files": "Exports BO2-style STR and subtitle CSV files for direct manual editing.",
+        "One TXT file (recommended)": "Exports every translatable line into one TXT file. Text Order can use scenario flow or source order.",
+        "Folder of TXT files": "Exports one TXT per original source file in source order. Scenario Flow is unavailable for this format.",
+        "Original STR/CSV files": "Exports BO2-style files in source order. Scenario Flow is unavailable for this format.",
+    }
+    TEXT_ORDER_LABELS = {
+        "Scenario Flow (recommended)": "scenario",
+        "Source File Order": "source",
     }
 
     def __init__(self) -> None:
@@ -1862,6 +2112,7 @@ class ToolkitApp(tk.Tk):
         self.extract_output_folder = tk.StringVar(value=str(DEFAULT_OUTPUT_ROOT / "extracted"))
         self.extract_assets_choice = tk.StringVar(value="Text and Fonts")
         self.text_export_choice = tk.StringVar(value="One TXT file (recommended)")
+        self.text_order_choice = tk.StringVar(value="Scenario Flow (recommended)")
         self.extract_status = tk.StringVar(value="Ready.")
         self.text_export_hint = tk.StringVar(value=self.TEXT_EXPORT_HINTS[self.text_export_choice.get()])
 
@@ -1956,8 +2207,11 @@ class ToolkitApp(tk.Tk):
         )
         self.text_export_hint_label = ttk.Label(parent, textvariable=self.text_export_hint, style="Hint.TLabel", wraplength=660, justify="left")
         self.text_export_hint_label.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        self.text_order_field, self.text_order_combo = self.combo_field(
+            parent, 5, "Text Order (One TXT file only)", self.text_order_choice, tuple(self.TEXT_ORDER_LABELS)
+        )
         footer = ttk.Frame(parent, style="Footer.TFrame", padding=(14, 12))
-        footer.grid(row=5, column=0, sticky="ew", pady=(24, 0))
+        footer.grid(row=6, column=0, sticky="ew", pady=(16, 0))
         footer.columnconfigure(0, weight=1)
         ttk.Label(footer, textvariable=self.extract_status, style="Status.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
         self.button(footer, text="Extract", style="Accent.TButton", command=self.extract).grid(row=1, column=0, sticky="ew")
@@ -2026,11 +2280,22 @@ class ToolkitApp(tk.Tk):
 
     def update_text_export_hint(self) -> None:
         self.text_export_hint.set(self.TEXT_EXPORT_HINTS.get(self.text_export_choice.get(), ""))
+        self.update_text_order_state()
+
+    def update_text_order_state(self) -> None:
+        asset_mode = self.ASSET_LABELS.get(self.extract_assets_choice.get(), "both")
+        layout, _directory_format = self.TEXT_EXPORT_LABELS.get(self.text_export_choice.get(), ("single", "txt"))
+        if asset_mode == "font" or layout != "single":
+            self.text_order_choice.set("Source File Order")
+            self.text_order_combo.configure(state="disabled")
+        else:
+            self.text_order_combo.configure(state="readonly")
 
     def update_asset_mode(self) -> None:
         asset_mode = self.ASSET_LABELS.get(self.extract_assets_choice.get(), "both")
         if asset_mode == "font":
             self.text_export_combo.configure(state="disabled")
+            self.text_order_combo.configure(state="disabled")
             self.text_export_hint.set("Disabled because font-only extraction does not export text.")
             self.text_export_hint_label.configure(style="DisabledHint.TLabel")
         else:
@@ -2043,11 +2308,12 @@ class ToolkitApp(tk.Tk):
         output_root = Path(self.extract_output_folder.get())
         asset_mode = self.ASSET_LABELS[self.extract_assets_choice.get()]
         layout, directory_format = self.TEXT_EXPORT_LABELS[self.text_export_choice.get()]
+        text_ordering = self.TEXT_ORDER_LABELS[self.text_order_choice.get()] if layout == "single" else "source"
         if not game_path.exists():
             self.task_failed(self.extract_status, FileNotFoundError("Select a valid Call of Duty: Black Ops II folder."))
             return
         def task() -> dict[str, object]:
-            return extract_assets(game_path, output_root, None, None, asset_mode, layout, directory_format)
+            return extract_assets(game_path, output_root, None, None, asset_mode, layout, directory_format, text_ordering)
         def success(result: dict[str, object]) -> None:
             summary = summarize_result(result)
             text_count = summary.get("text", {}).get("total_records", 0) if isinstance(summary.get("text"), dict) else 0
@@ -2102,6 +2368,7 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--mode", choices=("text", "font", "both"), default="both")
     extract.add_argument("--layout", choices=("single", "directory"), default="single")
     extract.add_argument("--directory-format", choices=("txt", "original"), default="txt")
+    extract.add_argument("--text-order", choices=("scenario", "source"))
 
     pack = sub.add_parser("pack", help="Build text.bin, font.bin, or all.bin from translated output.")
     pack.add_argument("--input", required=True, help="Translated input folder.")
@@ -2128,6 +2395,7 @@ def summarize_result(result: dict) -> dict:
             "text_files": len(text.get("text_files", [])),
             "text_format": text.get("text_format"),
             "layout": text.get("layout"),
+            "ordering": text.get("ordering"),
         }
     if "font" in result:
         font = result["font"]
@@ -2164,6 +2432,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "extract":
+        text_order = args.text_order or ("scenario" if args.layout == "single" else "source")
+        if args.layout != "single" and text_order == "scenario":
+            parser.error("--text-order scenario is available only with --layout single")
         result = extract_assets(
             Path(args.game),
             Path(args.out),
@@ -2172,6 +2443,7 @@ def main(argv: list[str] | None = None) -> int:
             args.mode,
             args.layout,
             args.directory_format,
+            text_order,
         )
         emit_cli_summary(result)
         return 0

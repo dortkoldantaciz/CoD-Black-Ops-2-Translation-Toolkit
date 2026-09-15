@@ -131,10 +131,23 @@ namespace
     bool g_startLogged = false;
 
     constexpr uintptr_t T6_IMAGE_BASE = 0x00400000;
-    constexpr uintptr_t T6_POOL_POINTERS_VA = 0x00BD46B8;
-    constexpr uintptr_t T6_POOL_CAPACITIES_VA = 0x00BD42F8;
-    constexpr uintptr_t T6_XASSET_ENTRIES_VA = 0x01178C50;
-    constexpr uintptr_t T6_DB_FIND_XASSET_ENTRY_VA = 0x00778730;
+    struct T6RuntimeProfile
+    {
+        const char* name;
+        uintptr_t poolPointersVa;
+        uintptr_t poolCapacitiesVa;
+        uintptr_t xassetEntriesVa;
+        uintptr_t dbFindXAssetEntryVa;
+    };
+
+    // The 2026 Steam update kept BO2 x86 and its asset layouts intact, but the
+    // executable code/data moved. Runtime signature checks select the matching
+    // profile so one proxy DLL works with both releases.
+    constexpr T6RuntimeProfile T6_PROFILES[] = {
+        {"new-steam", 0x00B3F188, 0x00B3EDC8, 0x010E92C8, 0x00589CD0},
+        {"old-pre-update", 0x00BD46B8, 0x00BD42F8, 0x01178C50, 0x00778730},
+    };
+    const T6RuntimeProfile* g_runtimeProfile = nullptr;
     constexpr uint32_t T6_XASSET_ENTRY_COUNT = 0x752F;
     constexpr uint32_t T6_XASSET_ENTRY_SIZE = 0x10;
     constexpr int T6_ASSET_LOCALIZE = 24;
@@ -296,15 +309,34 @@ namespace
         return std::string::npos;
     }
 
-    void ParseRuntimeConfig(const std::vector<uint8_t>& data)
+    size_t FindLastMagic(const std::vector<uint8_t>& data, const char* magic)
     {
-        const size_t configOffset = FindMagic(data, "T6TRCFG1");
-        if (configOffset == std::string::npos || configOffset + 12 > data.size())
-            return;
+        if (data.size() < 8)
+            return std::string::npos;
+        for (size_t i = data.size() - 8;; --i)
+        {
+            if (memcmp(data.data() + i, magic, 8) == 0)
+                return i;
+            if (i == 0)
+                break;
+        }
+        return std::string::npos;
+    }
+
+    bool ParseRuntimeConfig(const std::vector<uint8_t>& data)
+    {
+        // The config trailer is appended at the end of every package. Search
+        // backwards so translated text containing the same bytes cannot be
+        // mistaken for the runtime flags.
+        const size_t configOffset = FindLastMagic(data, "T6TRCFG1");
+        if (configOffset == std::string::npos || configOffset + 12 != data.size())
+            return false;
         size_t offset = configOffset + 8;
         uint32_t flags = 0;
-        if (ReadU32(data, offset, flags))
-            g_fileLoggingEnabled = (flags & 1u) != 0;
+        if (!ReadU32(data, offset, flags))
+            return false;
+        g_fileLoggingEnabled = (flags & 1u) != 0;
+        return true;
     }
 
     bool ParseFontPayload(const std::vector<uint8_t>& data, const std::filesystem::path& path)
@@ -421,8 +453,6 @@ namespace
         const auto data = ReadAllBytes(path);
         if (data.size() < 16 || memcmp(data.data(), "T6TRTXT1", 8) != 0)
             return false;
-        ParseRuntimeConfig(data);
-
         Payload payload;
         size_t offset = 8;
         uint32_t localizeCount = 0;
@@ -459,6 +489,9 @@ namespace
         g_payload = std::move(payload);
         g_payloadLoaded = true;
         g_textPayloadLoaded = true;
+        // A text-only repack is authoritative for runtime options. An older
+        // font.bin may still be present and must not turn logging back on.
+        ParseRuntimeConfig(data);
         g_logPath = path.parent_path() / "t6_translation.log";
         Log("text payload loaded: " + path.string());
         Log("localize records: " + std::to_string(g_payload.localize.size()) + ", stringtable records: " + std::to_string(g_payload.stringTables.size()));
@@ -471,20 +504,13 @@ namespace
         const auto data = ReadAllBytes(path);
         if (data.size() < 8)
             return false;
-        ParseRuntimeConfig(data);
+        if (!g_textPayloadLoaded && FindMagic(data, "T6TRFNT1") != std::string::npos)
+            ParseRuntimeConfig(data);
         return ParseFontPayload(data, path);
     }
 
     bool LoadPayload()
     {
-        if (g_logPath.empty())
-            g_logPath = ModuleDirectory() / "t6_translation.log";
-        if (!g_startLogged)
-        {
-            g_startLogged = true;
-            Log("runtime started: font patch mode=entry-only");
-        }
-
         const auto envPath = GetEnvW(L"T6TR_PAYLOAD");
         if (!envPath.empty())
         {
@@ -507,6 +533,17 @@ namespace
             LoadTextPayloadFromPath(moduleDir / "dll.bin");
         if (!g_fontPayloadLoaded)
             LoadFontPayloadFromPath(moduleDir / "font.bin");
+
+        // Payload loaders parse T6TRCFG1 before logging. Do not emit the
+        // startup message earlier: a disabled-log package would otherwise
+        // create t6_translation.log before its flag could take effect.
+        if (g_logPath.empty())
+            g_logPath = moduleDir / "t6_translation.log";
+        if (!g_startLogged)
+        {
+            g_startLogged = true;
+            Log("runtime started: font patch mode=entry-only");
+        }
 
         if (g_payloadLoaded)
         {
@@ -670,6 +707,10 @@ namespace
 
     bool WriteU32(uintptr_t address, uint32_t value)
     {
+        uint32_t current = 0;
+        if (TryReadU32(address, current) && current == value)
+            return false;
+
         DWORD oldProtect = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(address), sizeof(value), PAGE_READWRITE, &oldProtect))
             return false;
@@ -692,6 +733,17 @@ namespace
 
     bool WriteU16(uintptr_t address, uint16_t value)
     {
+        uint16_t current = 0;
+        __try
+        {
+            current = *reinterpret_cast<const uint16_t*>(address);
+            if (current == value)
+                return false;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+
         DWORD oldProtect = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(address), sizeof(value), PAGE_READWRITE, &oldProtect))
             return false;
@@ -760,6 +812,28 @@ namespace
         const uintptr_t begin = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t end = begin + mbi.RegionSize;
         return address >= begin && address + size <= end;
+    }
+
+    const T6RuntimeProfile* ResolveRuntimeProfile()
+    {
+        if (g_runtimeProfile)
+            return g_runtimeProfile;
+
+        for (const auto& profile : T6_PROFILES)
+        {
+            const uintptr_t dbFind = RebaseT6Va(profile.dbFindXAssetEntryVa);
+            if (IsReadableAddress(dbFind, sizeof(DB_FIND_PROLOGUE))
+                && memcmp(reinterpret_cast<const void*>(dbFind), DB_FIND_PROLOGUE, sizeof(DB_FIND_PROLOGUE)) == 0)
+            {
+                g_runtimeProfile = &profile;
+                Log(std::string("runtime profile selected: ") + profile.name);
+                return g_runtimeProfile;
+            }
+        }
+
+        if (g_scanPass <= 1)
+            Log("runtime profile not recognized");
+        return nullptr;
     }
 
     bool TryReadCStringRaw(uint32_t pointer, size_t maxLength, std::string& value)
@@ -988,8 +1062,11 @@ namespace
 
     bool ReadPoolInfo(const std::vector<Region>& regions, int assetType, uint32_t& pool, uint32_t& capacity)
     {
-        const uintptr_t poolPointers = RebaseT6Va(T6_POOL_POINTERS_VA);
-        const uintptr_t poolCapacities = RebaseT6Va(T6_POOL_CAPACITIES_VA);
+        const auto* profile = ResolveRuntimeProfile();
+        if (!profile)
+            return false;
+        const uintptr_t poolPointers = RebaseT6Va(profile->poolPointersVa);
+        const uintptr_t poolCapacities = RebaseT6Va(profile->poolCapacitiesVa);
         if (!IsReadableRange(regions, poolPointers + static_cast<uintptr_t>(assetType) * 4, 4)
             || !IsReadableRange(regions, poolCapacities + static_cast<uintptr_t>(assetType) * 4, 4))
         {
@@ -1578,7 +1655,10 @@ original_return_missing:
             }
         }
 
-        const uintptr_t target = RebaseT6Va(T6_DB_FIND_XASSET_ENTRY_VA);
+        const auto* profile = ResolveRuntimeProfile();
+        if (!profile)
+            return false;
+        const uintptr_t target = RebaseT6Va(profile->dbFindXAssetEntryVa);
         if (!IsReadableAddress(target, sizeof(DB_FIND_PROLOGUE)) || memcmp(reinterpret_cast<const void*>(target), DB_FIND_PROLOGUE, sizeof(DB_FIND_PROLOGUE)) != 0)
         {
             Log("db_find hook failed: unexpected prologue at " + std::to_string(target));
@@ -1610,7 +1690,10 @@ original_return_missing:
         stringTableCandidates = 0;
         stringTableMatched = 0;
 
-        const uintptr_t entries = RebaseT6Va(T6_XASSET_ENTRIES_VA);
+        const auto* profile = ResolveRuntimeProfile();
+        if (!profile)
+            return 0;
+        const uintptr_t entries = RebaseT6Va(profile->xassetEntriesVa);
         if (!IsReadableRange(regions, entries, T6_XASSET_ENTRY_SIZE))
         {
             Log("xasset entries not readable");
@@ -1748,7 +1831,17 @@ original_return_missing:
         if (!imageAddress || !atlas || atlas->rgba.empty())
             return false;
         if (atlas->view)
-            return WriteU32(imageAddress, reinterpret_cast<uint32_t>(atlas->view));
+        {
+            const uint32_t viewAddress = reinterpret_cast<uint32_t>(atlas->view);
+            uint32_t currentView = 0;
+            if (!TryReadU32(imageAddress, currentView))
+                return false;
+            if (currentView != viewAddress && !WriteU32(imageAddress, viewAddress))
+                return false;
+            WriteU16(imageAddress + 20, static_cast<uint16_t>(atlas->width));
+            WriteU16(imageAddress + 22, static_cast<uint16_t>(atlas->height));
+            return true;
+        }
 
         uint32_t oldViewAddress = 0;
         if (!TryReadU32(imageAddress, oldViewAddress) || !oldViewAddress)
@@ -1795,7 +1888,10 @@ original_return_missing:
         WriteU16(imageAddress + 20, static_cast<uint16_t>(atlas->width));
         WriteU16(imageAddress + 22, static_cast<uint16_t>(atlas->height));
         Log("font atlas texture created key=" + atlas->key + " " + std::to_string(atlas->width) + "x" + std::to_string(atlas->height));
-        return WriteU32(imageAddress, reinterpret_cast<uint32_t>(atlas->view));
+        const uint32_t viewAddress = reinterpret_cast<uint32_t>(atlas->view);
+        uint32_t currentView = 0;
+        return (TryReadU32(imageAddress, currentView) && currentView == viewAddress)
+            || WriteU32(imageAddress, viewAddress);
     }
 
     bool PatchFontMaterialAtlas(uintptr_t materialAddress, const std::string& atlasKey)
@@ -1830,13 +1926,19 @@ original_return_missing:
         TryReadU32(header + 20, material);
         TryReadU32(header + 24, glowMaterial);
 
+        // A font's glyph coordinates belong to its replacement atlas. Do not
+        // publish those coordinates before the D3D texture is ready; retry on
+        // the next scan instead of briefly rendering corrupt glyphs.
+        const bool materialReady = PatchFontMaterialAtlas(material, font->atlasKey);
+        const bool glowReady = PatchFontMaterialAtlas(glowMaterial, font->atlasKey);
+        if (!materialReady && !glowReady)
+            return false;
+
         bool changed = false;
         changed |= WriteU32(header + 4, static_cast<uint32_t>(font->pixelHeight));
         changed |= WriteU32(header + 8, static_cast<uint32_t>(font->isScalingAllowed));
         changed |= WriteU32(header + 12, static_cast<uint32_t>(font->glyphs.size()));
         changed |= WriteU32(header + 28, reinterpret_cast<uint32_t>(font->glyphs.data()));
-        changed |= PatchFontMaterialAtlas(material, font->atlasKey);
-        changed |= PatchFontMaterialAtlas(glowMaterial, font->atlasKey);
 
         if (changed)
         {
@@ -1854,7 +1956,10 @@ original_return_missing:
     {
         if (!g_fontPayloadLoaded)
             return 0;
-        const uintptr_t entries = RebaseT6Va(T6_XASSET_ENTRIES_VA);
+        const auto* profile = ResolveRuntimeProfile();
+        if (!profile)
+            return 0;
+        const uintptr_t entries = RebaseT6Va(profile->xassetEntriesVa);
         if (!IsReadableRange(regions, entries, T6_XASSET_ENTRY_SIZE))
             return 0;
 
@@ -1956,17 +2061,17 @@ original_return_missing:
         if (!LoadPayload())
             return 0;
 
-        Log("db_find inline hook disabled; using delayed safe scans");
-        Sleep(6000);
+        Log("db_find inline hook disabled; using safe scans");
 
         Log("worker scan loop active");
-        for (int i = 0; ; ++i)
+        const DWORD startedAt = GetTickCount();
+        for (;;)
         {
-            if (i < 90 || i % 5 == 0)
-            {
-                ApplyAll();
-            }
-            Sleep(1000);
+            // The legal/start screens can appear before the old six-second
+            // startup delay expired. Scan immediately, then poll the early
+            // asset loading period closely without an unsafe inline hook.
+            ApplyAll();
+            Sleep(GetTickCount() - startedAt < 15000 ? 150 : 500);
         }
     }
 }

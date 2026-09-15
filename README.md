@@ -1,12 +1,12 @@
 ﻿# Call of Duty Black Ops 2 Translation Toolkit
 
-A toolkit for translating **Call of Duty: Black Ops II** text and preparing replacement font assets.
+A toolkit for translating **Call of Duty: Black Ops II** text and preparing replacement font assets. The included hook automatically supports both the pre-update game and the current Steam version.
 
 ## Text Workflow
 
 1. Open the toolkit and select the Black Ops II installation folder.
 2. Open **Extract** and choose an output folder.
-3. Extract text as one TXT file or as a folder of TXT files.
+3. Extract text as one TXT file or as a folder of TXT files. **Scenario Flow** is recommended: campaign missions are grouped in story order and spoken lines follow the soundbank dialogue order instead of localization ID order.
 4. Translate the TXT without deleting or renaming its manifest.
 5. Keep every text entry on one physical line. Use `\n` for in-game line breaks.
 6. Open **Pack**, select the translated output folder, and choose a package output folder.
@@ -27,7 +27,7 @@ Edit the PNG and, if needed, the matching metric CSV files. Use **Pack** to buil
 - `font.bin` contains fonts only.
 - `all.bin` contains text and fonts together.
 
-The game can load either `all.bin`, or separate `text.bin` and `font.bin`, next to `xinput1_3.dll`.
+The game can load either `all.bin`, or separate `text.bin` and `font.bin`, next to `xinput1_3.dll`. The same DLL and package work with both supported game versions; no version selection is required.
 
 ## Files
 
