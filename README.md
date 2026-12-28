@@ -1,6 +1,6 @@
 ﻿# Call of Duty Black Ops 2 Translation Toolkit
 
-A toolkit for translating **Call of Duty: Black Ops II** text and preparing replacement font assets. The included hook automatically supports both the pre-update game and the current Steam version.
+A toolkit for translating **Call of Duty: Black Ops II** text and preparing replacement font assets. The included hook automatically supports the pre-update game, the August 2026 and October 2026 Steam updates, and includes dynamic signature detection for future x86 updates.
 
 ## Text Workflow
 
@@ -27,7 +27,7 @@ Edit the PNG and, if needed, the matching metric CSV files. Use **Pack** to buil
 - `font.bin` contains fonts only.
 - `all.bin` contains text and fonts together.
 
-The game can load either `all.bin`, or separate `text.bin` and `font.bin`, next to `xinput1_3.dll`. The same DLL and package work with both supported game versions; no version selection is required.
+The game can load either `all.bin`, or separate `text.bin` and `font.bin`, next to `xinput1_3.dll`. The same DLL and package work across all supported game versions (pre-update, August 2026 Steam, October 2026 Steam, and future compatible x86 updates); no version selection is required.
 
 ## Files
 

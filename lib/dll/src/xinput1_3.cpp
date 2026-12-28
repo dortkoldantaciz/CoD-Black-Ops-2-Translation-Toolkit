@@ -131,22 +131,65 @@ namespace
     bool g_startLogged = false;
 
     constexpr uintptr_t T6_IMAGE_BASE = 0x00400000;
-    struct T6RuntimeProfile
-    {
-        const char* name;
-        uintptr_t poolPointersVa;
-        uintptr_t poolCapacitiesVa;
-        uintptr_t xassetEntriesVa;
-        uintptr_t dbFindXAssetEntryVa;
+    constexpr int T6_ASSET_TYPE_COUNT = 60;
+    constexpr uintptr_t T6_POOL_CAPS_TO_PTRS_OFFSET = 0x3C0;
+
+    constexpr uintptr_t T6_STEAM2026_ASSET_NAMES_VA = 0x00B3E700;
+    constexpr uintptr_t T6_STEAM2026_POOL_CAPS_VA = 0x00B3EDC8;
+    constexpr uintptr_t T6_STEAM2026_POOL_PTRS_VA = 0x00B3F188;
+    constexpr uintptr_t T6_STEAM2026_XASSET_ENTRIES_VA = 0x010E92C8;
+    constexpr uintptr_t T6_STEAM2026_ASSET34_PTR_VA = 0x010E92A4;
+    constexpr uintptr_t T6_STEAM2026_ASSET50_PTR_VA = 0x0115E5C8;
+    constexpr uintptr_t T6_STEAM2026_08_DB_FIND_VA = 0x00589CD0;
+
+    constexpr uintptr_t T6_OLD_POOL_CAPS_VA = 0x00BD42F8;
+    constexpr uintptr_t T6_OLD_POOL_PTRS_VA = 0x00BD46B8;
+    constexpr uintptr_t T6_OLD_XASSET_ENTRIES_VA = 0x01178C50;
+    constexpr uintptr_t T6_OLD_DB_FIND_VA = 0x00778730;
+
+    constexpr uint32_t T6_TS_STEAM_2026_08 = 0x6A83330Cu;
+    constexpr uint32_t T6_TS_STEAM_2026_10 = 0x6ADF0AE4u;
+
+    constexpr uint32_t T6_POOL_CAPACITIES_PREFIX[16] = {
+        64, 65, 64, 64, 6400, 1400, 4096, 2048, 4096, 32, 16, 1, 1, 1, 1, 1,
     };
 
-    // The 2026 Steam update kept BO2 x86 and its asset layouts intact, but the
-    // executable code/data moved. Runtime signature checks select the matching
-    // profile so one proxy DLL works with both releases.
-    constexpr T6RuntimeProfile T6_PROFILES[] = {
-        {"new-steam", 0x00B3F188, 0x00B3EDC8, 0x010E92C8, 0x00589CD0},
-        {"old-pre-update", 0x00BD46B8, 0x00BD42F8, 0x01178C50, 0x00778730},
+    constexpr uint8_t T6_DB_FIND_MOD_PATTERN[18] = {
+        0xB8, 0x73, 0xB2, 0xE7, 0x45, 0xF7, 0xE1, 0xC1, 0xEA, 0x0D, 0x69, 0xD2, 0x30, 0x75, 0x00, 0x00, 0x2B, 0xCA,
     };
+
+    struct T6RuntimeProfile
+    {
+        const char* name = nullptr;
+        uintptr_t poolPointersVa = 0;
+        uintptr_t poolCapacitiesVa = 0;
+        uintptr_t xassetEntriesVa = 0;
+        uintptr_t dbFindXAssetEntryVa = 0;
+        uint32_t timeDateStamp = 0;
+    };
+
+    struct PeSectionInfo
+    {
+        uintptr_t va = 0;
+        size_t size = 0;
+        DWORD characteristics = 0;
+    };
+
+    struct PeImageInfo
+    {
+        uintptr_t base = 0;
+        uintptr_t end = 0;
+        uint32_t timeDateStamp = 0;
+        uint32_t sizeOfImage = 0;
+        std::vector<PeSectionInfo> sections;
+    };
+
+    // The 2026 Steam updates (August and October) kept BO2 x86 and its .data/BSS
+    // asset table layout intact, while shifting .text addresses and keeping .text
+    // encrypted on disk under SteamStub. Validate .data signatures first so one
+    // proxy DLL supports old-pre-update, steam-2026-08, steam-2026-10, and future
+    // shifted x86 updates via dynamic discovery.
+    T6RuntimeProfile g_resolvedProfile = {};
     const T6RuntimeProfile* g_runtimeProfile = nullptr;
     constexpr uint32_t T6_XASSET_ENTRY_COUNT = 0x752F;
     constexpr uint32_t T6_XASSET_ENTRY_SIZE = 0x10;
@@ -814,25 +857,594 @@ namespace
         return address >= begin && address + size <= end;
     }
 
+    bool TryReadU16(uintptr_t address, uint16_t& value)
+    {
+        __try
+        {
+            value = *reinterpret_cast<const uint16_t*>(address);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool TryReadU8(uintptr_t address, uint8_t& value)
+    {
+        __try
+        {
+            value = *reinterpret_cast<const uint8_t*>(address);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool TryReadBytesSafe(uintptr_t address, void* outBuffer, size_t size)
+    {
+        __try
+        {
+            memcpy(outBuffer, reinterpret_cast<const void*>(address), size);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool TryMemCmpSafe(uintptr_t address, const void* expected, size_t size)
+    {
+        __try
+        {
+            return memcmp(reinterpret_cast<const void*>(address), expected, size) == 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool TryReadCStringRaw(uint32_t pointer, size_t maxLength, std::string& value);
+
+    std::string FormatHex(uintptr_t value)
+    {
+        char buffer[32] = {};
+        std::snprintf(buffer, sizeof(buffer), "0x%08X", static_cast<unsigned int>(value));
+        return buffer;
+    }
+
+    uintptr_t RebaseVaForBase(uintptr_t moduleBase, uintptr_t va)
+    {
+        return moduleBase + (va - T6_IMAGE_BASE);
+    }
+
+    bool IsInImage(const PeImageInfo& img, uintptr_t addr)
+    {
+        return addr >= img.base && addr < img.end;
+    }
+
+    uintptr_t ResolveImagePointer(const PeImageInfo& img, uint32_t rawPtr)
+    {
+        if (!rawPtr)
+            return 0;
+        if (rawPtr >= img.base && rawPtr < img.end)
+            return static_cast<uintptr_t>(rawPtr);
+        const size_t imageSpan = img.end - img.base;
+        if (rawPtr >= T6_IMAGE_BASE && static_cast<size_t>(rawPtr - T6_IMAGE_BASE) < imageSpan)
+            return img.base + static_cast<uintptr_t>(rawPtr - T6_IMAGE_BASE);
+        return 0;
+    }
+
+    uintptr_t NormalizeToT6Va(const PeImageInfo& img, uintptr_t addr)
+    {
+        if (!addr)
+            return 0;
+        return (addr - img.base) + T6_IMAGE_BASE;
+    }
+
+    bool ReadPeImageInfo(uintptr_t moduleBase, PeImageInfo& out)
+    {
+        out = {};
+        if (!moduleBase || !IsReadableAddress(moduleBase, sizeof(IMAGE_DOS_HEADER)))
+            return false;
+
+        uint16_t mz = 0;
+        if (!TryReadU16(moduleBase, mz) || mz != IMAGE_DOS_SIGNATURE)
+            return false;
+
+        uint32_t lfanew = 0;
+        if (!TryReadU32(moduleBase + offsetof(IMAGE_DOS_HEADER, e_lfanew), lfanew) || lfanew < sizeof(IMAGE_DOS_HEADER) || lfanew > 0x1000)
+            return false;
+
+        const uintptr_t ntAddr = moduleBase + lfanew;
+        if (!IsReadableAddress(ntAddr, sizeof(IMAGE_NT_HEADERS32)))
+            return false;
+
+        uint32_t ntSig = 0;
+        if (!TryReadU32(ntAddr, ntSig) || ntSig != IMAGE_NT_SIGNATURE)
+            return false;
+
+        const uintptr_t fileHeaderAddr = ntAddr + 4;
+        uint16_t numSections = 0;
+        uint16_t optHeaderSize = 0;
+        uint32_t timeDateStamp = 0;
+        if (!TryReadU16(fileHeaderAddr + offsetof(IMAGE_FILE_HEADER, NumberOfSections), numSections)
+            || !TryReadU16(fileHeaderAddr + offsetof(IMAGE_FILE_HEADER, SizeOfOptionalHeader), optHeaderSize)
+            || !TryReadU32(fileHeaderAddr + offsetof(IMAGE_FILE_HEADER, TimeDateStamp), timeDateStamp))
+        {
+            return false;
+        }
+        if (numSections == 0 || numSections > 64 || optHeaderSize < sizeof(IMAGE_OPTIONAL_HEADER32))
+            return false;
+
+        const uintptr_t optAddr = fileHeaderAddr + sizeof(IMAGE_FILE_HEADER);
+        uint16_t optMagic = 0;
+        uint32_t sizeOfImage = 0;
+        if (!TryReadU16(optAddr, optMagic) || optMagic != IMAGE_NT_OPTIONAL_HDR32_MAGIC
+            || !TryReadU32(optAddr + offsetof(IMAGE_OPTIONAL_HEADER32, SizeOfImage), sizeOfImage)
+            || sizeOfImage < 0x10000)
+        {
+            return false;
+        }
+
+        const uintptr_t sectionsAddr = optAddr + optHeaderSize;
+        if (!IsReadableAddress(sectionsAddr, static_cast<size_t>(numSections) * sizeof(IMAGE_SECTION_HEADER)))
+            return false;
+
+        out.base = moduleBase;
+        out.end = moduleBase + sizeOfImage;
+        out.timeDateStamp = timeDateStamp;
+        out.sizeOfImage = sizeOfImage;
+        out.sections.reserve(numSections);
+
+        for (uint16_t i = 0; i < numSections; ++i)
+        {
+            const uintptr_t secAddr = sectionsAddr + static_cast<size_t>(i) * sizeof(IMAGE_SECTION_HEADER);
+            uint32_t virtualSize = 0;
+            uint32_t virtualAddress = 0;
+            uint32_t rawSize = 0;
+            uint32_t chars = 0;
+            if (!TryReadU32(secAddr + offsetof(IMAGE_SECTION_HEADER, Misc.VirtualSize), virtualSize)
+                || !TryReadU32(secAddr + offsetof(IMAGE_SECTION_HEADER, VirtualAddress), virtualAddress)
+                || !TryReadU32(secAddr + offsetof(IMAGE_SECTION_HEADER, SizeOfRawData), rawSize)
+                || !TryReadU32(secAddr + offsetof(IMAGE_SECTION_HEADER, Characteristics), chars))
+            {
+                return false;
+            }
+            if (virtualAddress >= sizeOfImage)
+                continue;
+            size_t span = virtualSize ? virtualSize : rawSize;
+            const size_t maxSpan = sizeOfImage - virtualAddress;
+            if (span > maxSpan)
+                span = maxSpan;
+            if (span == 0)
+                continue;
+            out.sections.push_back({moduleBase + virtualAddress, span, chars});
+        }
+        return !out.sections.empty();
+    }
+
+    bool ValidatePoolTablesBasic(const PeImageInfo& img, uintptr_t capsAddr, uintptr_t ptrsAddr)
+    {
+        const size_t tableBytes = static_cast<size_t>(T6_ASSET_TYPE_COUNT) * 4;
+        if (!IsInImage(img, capsAddr) || !IsInImage(img, ptrsAddr))
+            return false;
+        if (img.end - capsAddr < tableBytes || img.end - ptrsAddr < tableBytes)
+            return false;
+        if (!IsReadableAddress(capsAddr, tableBytes) || !IsReadableAddress(ptrsAddr, tableBytes))
+            return false;
+
+        uint32_t capFont = 0, capLocalize = 0, capStringTable = 0;
+        uint32_t rawPtrFont = 0, rawPtrLocalize = 0, rawPtrStringTable = 0;
+        if (!TryReadU32(capsAddr + T6_ASSET_FONT * 4, capFont)
+            || !TryReadU32(capsAddr + T6_ASSET_LOCALIZE * 4, capLocalize)
+            || !TryReadU32(capsAddr + T6_ASSET_STRINGTABLE * 4, capStringTable)
+            || !TryReadU32(ptrsAddr + T6_ASSET_FONT * 4, rawPtrFont)
+            || !TryReadU32(ptrsAddr + T6_ASSET_LOCALIZE * 4, rawPtrLocalize)
+            || !TryReadU32(ptrsAddr + T6_ASSET_STRINGTABLE * 4, rawPtrStringTable))
+        {
+            return false;
+        }
+
+        if (capFont < 1 || capFont > 256 || capLocalize < 1024 || capLocalize > 65536 || capStringTable < 8 || capStringTable > 2048)
+            return false;
+
+        const uintptr_t ptrFont = ResolveImagePointer(img, rawPtrFont);
+        const uintptr_t ptrLocalize = ResolveImagePointer(img, rawPtrLocalize);
+        const uintptr_t ptrStringTable = ResolveImagePointer(img, rawPtrStringTable);
+        if (!ptrFont || !ptrLocalize || !ptrStringTable)
+            return false;
+        if (ptrFont == ptrLocalize || ptrFont == ptrStringTable || ptrLocalize == ptrStringTable)
+            return false;
+        return true;
+    }
+
+    bool ValidatePoolTablesStrict(const PeImageInfo& img, uintptr_t capsAddr, uintptr_t ptrsAddr)
+    {
+        if (!ValidatePoolTablesBasic(img, capsAddr, ptrsAddr))
+            return false;
+
+        for (size_t i = 0; i < std::size(T6_POOL_CAPACITIES_PREFIX); ++i)
+        {
+            uint32_t value = 0;
+            if (!TryReadU32(capsAddr + i * 4, value) || value != T6_POOL_CAPACITIES_PREFIX[i])
+                return false;
+        }
+
+        uint32_t capFont = 0, capLocalize = 0, capStringTable = 0;
+        uint32_t rawPtr34 = 0, rawPtr50 = 0;
+        if (!TryReadU32(capsAddr + T6_ASSET_FONT * 4, capFont)
+            || !TryReadU32(capsAddr + T6_ASSET_LOCALIZE * 4, capLocalize)
+            || !TryReadU32(capsAddr + T6_ASSET_STRINGTABLE * 4, capStringTable)
+            || !TryReadU32(ptrsAddr + 34 * 4, rawPtr34)
+            || !TryReadU32(ptrsAddr + 50 * 4, rawPtr50))
+        {
+            return false;
+        }
+
+        if (capFont != 16 || capLocalize != 11264 || capStringTable != 96)
+            return false;
+
+        return ResolveImagePointer(img, rawPtr34) != 0 && ResolveImagePointer(img, rawPtr50) != 0;
+    }
+
+    bool ValidateAssetNamesAt(const PeImageInfo& img, uintptr_t namesAddr)
+    {
+        const size_t tableBytes = static_cast<size_t>(T6_ASSET_TYPE_COUNT) * 4;
+        if (!IsInImage(img, namesAddr) || img.end - namesAddr < tableBytes || !IsReadableAddress(namesAddr, tableBytes))
+            return false;
+
+        struct ExpectedName
+        {
+            int index;
+            const char* text;
+        };
+        const ExpectedName expected[] = {
+            {0, "xmodelpieces"},
+            {T6_ASSET_FONT, "font"},
+            {T6_ASSET_LOCALIZE, "localize"},
+            {T6_ASSET_STRINGTABLE, "stringtable"},
+            {59, "zbarrier"},
+        };
+
+        std::string actual;
+        for (const auto& entry : expected)
+        {
+            uint32_t rawPtr = 0;
+            if (!TryReadU32(namesAddr + static_cast<uintptr_t>(entry.index) * 4, rawPtr))
+                return false;
+            const uintptr_t strAddr = ResolveImagePointer(img, rawPtr);
+            if (!strAddr || strAddr > UINT32_MAX)
+                return false;
+            if (!TryReadCStringRaw(static_cast<uint32_t>(strAddr), 64, actual) || actual != entry.text)
+                return false;
+        }
+        return true;
+    }
+
+    bool TryFindPoolsFromData(const PeImageInfo& img, uintptr_t& outCapsAddr, uintptr_t& outPtrsAddr)
+    {
+        outCapsAddr = 0;
+        outPtrsAddr = 0;
+        constexpr size_t kMaxDataScanBytes = 0x00800000;
+        constexpr size_t kPageSize = 0x1000;
+        const size_t prefixBytes = sizeof(T6_POOL_CAPACITIES_PREFIX);
+
+        for (const auto& sec : img.sections)
+        {
+            if (sec.characteristics & IMAGE_SCN_MEM_EXECUTE)
+                continue;
+            if (!(sec.characteristics & IMAGE_SCN_MEM_READ))
+                continue;
+
+            const size_t scanLen = (std::min)(sec.size, kMaxDataScanBytes);
+            if (scanLen < T6_POOL_CAPS_TO_PTRS_OFFSET + static_cast<size_t>(T6_ASSET_TYPE_COUNT) * 4)
+                continue;
+
+            for (size_t offset = 0; offset + prefixBytes <= scanLen;)
+            {
+                const uintptr_t addr = sec.va + offset;
+                MEMORY_BASIC_INFORMATION mbi = {};
+                if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))
+                    || mbi.State != MEM_COMMIT || !IsReadableProtect(mbi.Protect))
+                {
+                    const uintptr_t regionEnd = mbi.RegionSize
+                        ? (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize)
+                        : (addr + kPageSize);
+                    const uintptr_t next = (regionEnd > addr) ? regionEnd : (addr + kPageSize);
+                    offset = (next > sec.va) ? static_cast<size_t>(next - sec.va) : scanLen;
+                    continue;
+                }
+
+                const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                const size_t maxOffset = (regionEnd > sec.va)
+                    ? (std::min)(scanLen, static_cast<size_t>(regionEnd - sec.va))
+                    : scanLen;
+                if (maxOffset < offset + prefixBytes)
+                {
+                    offset = (maxOffset > offset) ? maxOffset : (offset + kPageSize);
+                    continue;
+                }
+
+                while (offset + prefixBytes <= maxOffset)
+                {
+                    const uintptr_t cur = sec.va + offset;
+                    uint32_t first = 0;
+                    if (TryReadU32(cur, first) && first == T6_POOL_CAPACITIES_PREFIX[0]
+                        && TryMemCmpSafe(cur, T6_POOL_CAPACITIES_PREFIX, prefixBytes))
+                    {
+                        const uintptr_t ptrsAddr = cur + T6_POOL_CAPS_TO_PTRS_OFFSET;
+                        if (ValidatePoolTablesStrict(img, cur, ptrsAddr))
+                        {
+                            outCapsAddr = cur;
+                            outPtrsAddr = ptrsAddr;
+                            return true;
+                        }
+                    }
+                    offset += 4;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool TryFindXAssetEntriesFromText(const PeImageInfo& img, uintptr_t& outEntriesAddr)
+    {
+        outEntriesAddr = 0;
+        constexpr size_t kPageSize = 0x1000;
+        constexpr size_t kFollowWindow = 80;
+        const size_t patSize = sizeof(T6_DB_FIND_MOD_PATTERN);
+        const size_t minTableBytes = static_cast<size_t>(T6_XASSET_ENTRY_COUNT) * T6_XASSET_ENTRY_SIZE;
+
+        std::unordered_map<uintptr_t, int> votes;
+
+        for (const auto& sec : img.sections)
+        {
+            if (!(sec.characteristics & IMAGE_SCN_MEM_EXECUTE))
+                continue;
+            if (sec.size < patSize)
+                continue;
+
+            for (size_t offset = 0; offset + patSize <= sec.size;)
+            {
+                const uintptr_t addr = sec.va + offset;
+                MEMORY_BASIC_INFORMATION mbi = {};
+                if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))
+                    || mbi.State != MEM_COMMIT || !IsReadableProtect(mbi.Protect))
+                {
+                    const uintptr_t regionEnd = mbi.RegionSize
+                        ? (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize)
+                        : (addr + kPageSize);
+                    const uintptr_t next = (regionEnd > addr) ? regionEnd : (addr + kPageSize);
+                    offset = (next > sec.va) ? static_cast<size_t>(next - sec.va) : sec.size;
+                    continue;
+                }
+
+                const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                const size_t maxOffset = (regionEnd > sec.va)
+                    ? (std::min)(sec.size, static_cast<size_t>(regionEnd - sec.va))
+                    : sec.size;
+                if (maxOffset < offset + patSize)
+                {
+                    offset = (maxOffset > offset) ? maxOffset : (offset + kPageSize);
+                    continue;
+                }
+
+                while (offset + patSize <= maxOffset)
+                {
+                    const uintptr_t cur = sec.va + offset;
+                    uint8_t firstByte = 0;
+                    if (!TryReadU8(cur, firstByte))
+                    {
+                        offset = maxOffset;
+                        break;
+                    }
+
+                    if (firstByte == T6_DB_FIND_MOD_PATTERN[0] && TryMemCmpSafe(cur, T6_DB_FIND_MOD_PATTERN, patSize))
+                    {
+                        const size_t winStart = offset + patSize;
+                        const size_t winEnd = (std::min)(sec.size, winStart + kFollowWindow);
+                        for (size_t w = winStart; w + 7 <= winEnd; ++w)
+                        {
+                            const uintptr_t wa = sec.va + w;
+                            if (!IsReadableAddress(wa, 8))
+                                break;
+                            uint8_t b[8] = {};
+                            if (!TryReadBytesSafe(wa, b, 8))
+                                break;
+
+                            uint32_t rawImm = 0;
+                            bool foundImm = false;
+                            // shl eax, 4; add eax, imm32
+                            if (b[0] == 0xC1 && b[1] == 0xE0 && b[2] == 0x04 && b[3] == 0x05)
+                            {
+                                memcpy(&rawImm, b + 4, 4);
+                                foundImm = true;
+                            }
+                            // shl r32, 4; add r32, imm32 (ecx/edx/ebx/esi/edi)
+                            else if (b[0] == 0xC1 && b[2] == 0x04 && b[3] == 0x81
+                                && ((b[1] == 0xE1 && b[4] == 0xC1) || (b[1] == 0xE2 && b[4] == 0xC2)
+                                    || (b[1] == 0xE3 && b[4] == 0xC3) || (b[1] == 0xE6 && b[4] == 0xC6)
+                                    || (b[1] == 0xE7 && b[4] == 0xC7)))
+                            {
+                                if (w + 9 <= winEnd && IsReadableAddress(wa + 5, 4) && TryReadBytesSafe(wa + 5, &rawImm, 4))
+                                    foundImm = true;
+                            }
+                            // sub ecx, imm32; sar ecx, 4
+                            else if (b[0] == 0x81 && b[1] == 0xE9 && w + 9 <= winEnd && IsReadableAddress(wa + 6, 3))
+                            {
+                                uint8_t tail[3] = {};
+                                if (!TryReadBytesSafe(wa + 6, tail, 3))
+                                    break;
+                                if (tail[0] == 0xC1 && tail[1] == 0xF9 && tail[2] == 0x04)
+                                {
+                                    memcpy(&rawImm, b + 2, 4);
+                                    foundImm = true;
+                                }
+                            }
+
+                            if (foundImm)
+                            {
+                                const uintptr_t resolved = ResolveImagePointer(img, rawImm);
+                                if (resolved && img.end - resolved >= minTableBytes)
+                                {
+                                    votes[resolved] += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        offset += patSize;
+                        continue;
+                    }
+                    ++offset;
+                }
+            }
+        }
+
+        int bestVotes = 0;
+        uintptr_t bestAddr = 0;
+        for (const auto& kv : votes)
+        {
+            if (kv.second > bestVotes)
+            {
+                bestVotes = kv.second;
+                bestAddr = kv.first;
+            }
+        }
+        if (bestAddr)
+        {
+            outEntriesAddr = bestAddr;
+            return true;
+        }
+        return false;
+    }
+
+    bool ResolveRuntimeProfileForBase(uintptr_t moduleBase, int scanPass, T6RuntimeProfile& outProfile)
+    {
+        outProfile = {};
+        PeImageInfo img;
+        if (!ReadPeImageInfo(moduleBase, img))
+            return false;
+
+        // Tier 1: Known 2026 Steam layout (Aug 2026, Oct 2026, and any future
+        // patch whose .data/BSS asset table layout matches).
+        {
+            const uintptr_t capsAddr = RebaseVaForBase(moduleBase, T6_STEAM2026_POOL_CAPS_VA);
+            const uintptr_t ptrsAddr = RebaseVaForBase(moduleBase, T6_STEAM2026_POOL_PTRS_VA);
+            const uintptr_t namesAddr = RebaseVaForBase(moduleBase, T6_STEAM2026_ASSET_NAMES_VA);
+            if (ValidatePoolTablesStrict(img, capsAddr, ptrsAddr) && ValidateAssetNamesAt(img, namesAddr))
+            {
+                uint32_t rawPtr34 = 0;
+                uint32_t rawPtr50 = 0;
+                TryReadU32(ptrsAddr + 34 * 4, rawPtr34);
+                TryReadU32(ptrsAddr + 50 * 4, rawPtr50);
+                const uintptr_t ptr34Va = NormalizeToT6Va(img, ResolveImagePointer(img, rawPtr34));
+                const uintptr_t ptr50Va = NormalizeToT6Va(img, ResolveImagePointer(img, rawPtr50));
+                if (ptr34Va == T6_STEAM2026_ASSET34_PTR_VA && ptr50Va == T6_STEAM2026_ASSET50_PTR_VA)
+                {
+                    if (img.timeDateStamp == T6_TS_STEAM_2026_08)
+                        outProfile.name = "steam-2026-08";
+                    else if (img.timeDateStamp == T6_TS_STEAM_2026_10)
+                        outProfile.name = "steam-2026-10";
+                    else
+                        outProfile.name = "steam-2026-compat";
+                    outProfile.poolPointersVa = T6_STEAM2026_POOL_PTRS_VA;
+                    outProfile.poolCapacitiesVa = T6_STEAM2026_POOL_CAPS_VA;
+                    outProfile.xassetEntriesVa = T6_STEAM2026_XASSET_ENTRIES_VA;
+                    outProfile.dbFindXAssetEntryVa = (img.timeDateStamp == T6_TS_STEAM_2026_08) ? T6_STEAM2026_08_DB_FIND_VA : 0;
+                    outProfile.timeDateStamp = img.timeDateStamp;
+                    return true;
+                }
+            }
+        }
+
+        // Tier 2: Known pre-update layout.
+        {
+            const uintptr_t capsAddr = RebaseVaForBase(moduleBase, T6_OLD_POOL_CAPS_VA);
+            const uintptr_t ptrsAddr = RebaseVaForBase(moduleBase, T6_OLD_POOL_PTRS_VA);
+            const uintptr_t dbFindAddr = RebaseVaForBase(moduleBase, T6_OLD_DB_FIND_VA);
+            const bool prologueMatch = IsReadableAddress(dbFindAddr, sizeof(DB_FIND_PROLOGUE))
+                && TryMemCmpSafe(dbFindAddr, DB_FIND_PROLOGUE, sizeof(DB_FIND_PROLOGUE));
+            if ((prologueMatch && ValidatePoolTablesBasic(img, capsAddr, ptrsAddr))
+                || ValidatePoolTablesStrict(img, capsAddr, ptrsAddr))
+            {
+                outProfile.name = "old-pre-update";
+                outProfile.poolPointersVa = T6_OLD_POOL_PTRS_VA;
+                outProfile.poolCapacitiesVa = T6_OLD_POOL_CAPS_VA;
+                outProfile.xassetEntriesVa = T6_OLD_XASSET_ENTRIES_VA;
+                outProfile.dbFindXAssetEntryVa = T6_OLD_DB_FIND_VA;
+                outProfile.timeDateStamp = img.timeDateStamp;
+                return true;
+            }
+        }
+
+        // Tier 3: Dynamic discovery for future shifted x86 BO2 updates.
+        {
+            uintptr_t dynCapsAddr = 0;
+            uintptr_t dynPtrsAddr = 0;
+            if (TryFindPoolsFromData(img, dynCapsAddr, dynPtrsAddr))
+            {
+                uintptr_t dynEntriesAddr = 0;
+                if (TryFindXAssetEntriesFromText(img, dynEntriesAddr))
+                {
+                    outProfile.name = "dynamic-scan";
+                    outProfile.poolPointersVa = NormalizeToT6Va(img, dynPtrsAddr);
+                    outProfile.poolCapacitiesVa = NormalizeToT6Va(img, dynCapsAddr);
+                    outProfile.xassetEntriesVa = NormalizeToT6Va(img, dynEntriesAddr);
+                    outProfile.dbFindXAssetEntryVa = 0;
+                    outProfile.timeDateStamp = img.timeDateStamp;
+                    return true;
+                }
+                if (scanPass >= 20)
+                {
+                    uint32_t rawPtr34 = 0;
+                    uint32_t rawPtr50 = 0;
+                    TryReadU32(dynPtrsAddr + 34 * 4, rawPtr34);
+                    TryReadU32(dynPtrsAddr + 50 * 4, rawPtr50);
+                    const uintptr_t p34 = ResolveImagePointer(img, rawPtr34);
+                    const uintptr_t p50 = ResolveImagePointer(img, rawPtr50);
+                    const size_t minTableBytes = static_cast<size_t>(T6_XASSET_ENTRY_COUNT) * T6_XASSET_ENTRY_SIZE;
+                    if (p34 && p50 && p50 > p34 && (p50 - p34) >= minTableBytes && (p50 - p34) <= 0x80000)
+                        dynEntriesAddr = p34 + 0x24;
+                    outProfile.name = "dynamic-data-fallback";
+                    outProfile.poolPointersVa = NormalizeToT6Va(img, dynPtrsAddr);
+                    outProfile.poolCapacitiesVa = NormalizeToT6Va(img, dynCapsAddr);
+                    outProfile.xassetEntriesVa = dynEntriesAddr ? NormalizeToT6Va(img, dynEntriesAddr) : 0;
+                    outProfile.dbFindXAssetEntryVa = 0;
+                    outProfile.timeDateStamp = img.timeDateStamp;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     const T6RuntimeProfile* ResolveRuntimeProfile()
     {
         if (g_runtimeProfile)
             return g_runtimeProfile;
 
-        for (const auto& profile : T6_PROFILES)
+        const auto moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        T6RuntimeProfile resolved;
+        if (ResolveRuntimeProfileForBase(moduleBase, g_scanPass, resolved))
         {
-            const uintptr_t dbFind = RebaseT6Va(profile.dbFindXAssetEntryVa);
-            if (IsReadableAddress(dbFind, sizeof(DB_FIND_PROLOGUE))
-                && memcmp(reinterpret_cast<const void*>(dbFind), DB_FIND_PROLOGUE, sizeof(DB_FIND_PROLOGUE)) == 0)
-            {
-                g_runtimeProfile = &profile;
-                Log(std::string("runtime profile selected: ") + profile.name);
-                return g_runtimeProfile;
-            }
+            g_resolvedProfile = resolved;
+            g_runtimeProfile = &g_resolvedProfile;
+            Log(std::string("runtime profile selected: ") + g_runtimeProfile->name
+                + " ts=" + FormatHex(g_runtimeProfile->timeDateStamp)
+                + " pools=" + FormatHex(g_runtimeProfile->poolPointersVa)
+                + " caps=" + FormatHex(g_runtimeProfile->poolCapacitiesVa)
+                + " entries=" + FormatHex(g_runtimeProfile->xassetEntriesVa));
+            return g_runtimeProfile;
         }
 
-        if (g_scanPass <= 1)
-            Log("runtime profile not recognized");
+        if (g_scanPass <= 1 || g_scanPass == 20)
+            Log("runtime profile not recognized (pass=" + std::to_string(g_scanPass) + ")");
         return nullptr;
     }
 
@@ -1656,7 +2268,7 @@ original_return_missing:
         }
 
         const auto* profile = ResolveRuntimeProfile();
-        if (!profile)
+        if (!profile || !profile->dbFindXAssetEntryVa)
             return false;
         const uintptr_t target = RebaseT6Va(profile->dbFindXAssetEntryVa);
         if (!IsReadableAddress(target, sizeof(DB_FIND_PROLOGUE)) || memcmp(reinterpret_cast<const void*>(target), DB_FIND_PROLOGUE, sizeof(DB_FIND_PROLOGUE)) != 0)
@@ -1691,7 +2303,7 @@ original_return_missing:
         stringTableMatched = 0;
 
         const auto* profile = ResolveRuntimeProfile();
-        if (!profile)
+        if (!profile || !profile->xassetEntriesVa)
             return 0;
         const uintptr_t entries = RebaseT6Va(profile->xassetEntriesVa);
         if (!IsReadableRange(regions, entries, T6_XASSET_ENTRY_SIZE))
@@ -1957,7 +2569,7 @@ original_return_missing:
         if (!g_fontPayloadLoaded)
             return 0;
         const auto* profile = ResolveRuntimeProfile();
-        if (!profile)
+        if (!profile || !profile->xassetEntriesVa)
             return 0;
         const uintptr_t entries = RebaseT6Va(profile->xassetEntriesVa);
         if (!IsReadableRange(regions, entries, T6_XASSET_ENTRY_SIZE))
@@ -2154,6 +2766,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI XInputOrd4(DWORD a, DWORD b, void*
     return fn ? fn(a, b, c) : XInputGetCapabilities(a, b, c);
 }
 
+#ifndef T6TR_TEST_HARNESS
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
@@ -2166,3 +2779,4 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
     }
     return TRUE;
 }
+#endif
