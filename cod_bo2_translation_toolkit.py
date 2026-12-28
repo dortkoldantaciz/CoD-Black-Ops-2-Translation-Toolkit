@@ -37,7 +37,7 @@ from typing import Iterable
 
 SHORT_APP_NAME = "CoD BO2 Translation Toolkit"
 APP_NAME = "Call of Duty Black Ops 2 Translation Toolkit"
-APP_VERSION = "v1.2"
+APP_VERSION = "v1.3"
 FORMAT_VERSION = 1
 BIN_MAGIC = b"BO2TRBIN"
 BIN_VERSION = 1
